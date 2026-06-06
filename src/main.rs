@@ -58,7 +58,38 @@ fn get_token() -> Result<String, Box<dyn std::error::Error>> {
     Ok(token)
 }
 
-fn render_events(events: &[&serde_json::Value]) -> String {
+fn extract_next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let link = headers.get("link")?.to_str().ok()?;
+    link.split(',')
+        .find(|part| part.contains(r#"rel="next""#))
+        .and_then(|part| part.split('<').nth(1))
+        .and_then(|part| part.split('>').next())
+        .map(|s| s.trim().to_string())
+}
+
+fn fetch_paginated(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    token: &str,
+) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let mut all_items: Vec<serde_json::Value> = Vec::new();
+    let mut next_url = Some(url.to_string());
+
+    while let Some(url) = next_url {
+        let response = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .header("User-Agent", "issue2md")
+            .send()?;
+        next_url = extract_next_link(response.headers());
+        let page: Vec<serde_json::Value> = response.json()?;
+        all_items.extend(page);
+    }
+
+    Ok(all_items)
+}
+
+fn render_events(events: &[serde_json::Value]) -> String {
     let mut md = String::new();
     for event in events {
         let actor = event["actor"]["login"].as_str().unwrap_or("unknown");
@@ -93,17 +124,66 @@ fn render_events(events: &[&serde_json::Value]) -> String {
             Some("assigned") => {
                 let assignee = event["assignee"]["login"].as_str().unwrap_or("");
                 md.push_str(&format!(
-                    "\n---\n**{}** assigned **{}** on {}\n",
+                    "\n---\n**{}** assigned **{}** {}\n",
                     actor, assignee, created_at
                 ));
             }
-            Some("cross-referenced") => {
-                let pr_number = event["source"]["issue"]["number"].as_u64().unwrap_or(0);
-                let pr_title = event["source"]["issue"]["title"].as_str().unwrap_or("");
+            Some("unassigned") => {
+                let assignee = event["assignee"]["login"].as_str().unwrap_or("");
                 md.push_str(&format!(
-                    "\n---\n**{}** linked a pull request that will close this issue {}:\n{} `#{}`\n",
-                    actor, created_at, pr_title, pr_number
+                    "\n---\n**{}** unassigned **{}** {}\n",
+                    actor, assignee, created_at
                 ));
+            }
+            Some("unlabeled") => {
+                let label = event["label"]["name"].as_str().unwrap_or("");
+                md.push_str(&format!(
+                    "\n---\n**{}** removed label `{}` {}\n",
+                    actor, label, created_at
+                ));
+            }
+            Some("renamed") => {
+                let from = event["rename"]["from"].as_str().unwrap_or("");
+                let to = event["rename"]["to"].as_str().unwrap_or("");
+                md.push_str(&format!(
+                    "\n---\n**{}** renamed from \"{}\" to \"{}\" {}\n",
+                    actor, from, to, created_at
+                ));
+            }
+            Some("milestoned") => {
+                let milestone = event["milestone"]["title"].as_str().unwrap_or("");
+                md.push_str(&format!(
+                    "\n---\n**{}** added to milestone `{}` {}\n",
+                    actor, milestone, created_at
+                ));
+            }
+            Some("demilestoned") => {
+                let milestone = event["milestone"]["title"].as_str().unwrap_or("");
+                md.push_str(&format!(
+                    "\n---\n**{}** removed from milestone `{}` {}\n",
+                    actor, milestone, created_at
+                ));
+            }
+            Some("locked") => {
+                md.push_str(&format!("\n---\n**{}** locked this {}\n", actor, created_at));
+            }
+            Some("cross-referenced") => {
+                let number = event["source"]["issue"]["number"].as_u64().unwrap_or(0);
+                let title = event["source"]["issue"]["title"].as_str().unwrap_or("");
+                let is_pr = !event["source"]["issue"]["pull_request"].is_null();
+                let will_close = event["will_close_target"].as_bool().unwrap_or(false);
+                if is_pr && will_close {
+                    md.push_str(&format!(
+                        "\n---\n**{}** linked a pull request that will close this issue {}:\n{} `#{}`\n",
+                        actor, created_at, title, number
+                    ));
+                } else {
+                    let kind = if is_pr { "pull request" } else { "issue" };
+                    md.push_str(&format!(
+                        "\n---\n**{}** mentioned this in {} `#{}` {}:\n{}\n",
+                        actor, kind, number, created_at, title
+                    ));
+                }
             }
             _ => {}
         }
@@ -136,25 +216,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         regex!(r"#(\d+)").replace_all(&raw_body, "`#$1`").to_string()
     };
 
-    let timeline: serde_json::Value = client
-        .get(format!("https://api.github.com/repos/{}/{}/issues/{}/timeline", id.owner, id.repo, id.issue_number))
-        .header("Authorization", format!("Bearer {}", token))
-        .header("User-Agent", "issue2md")
-        .send()?
-        .json()?;
-    let events: Vec<&serde_json::Value> = timeline
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter(|e| {
-                    matches!(
-                        e["event"].as_str(),
-                        Some("commented" | "labeled" | "closed" | "reopened" | "assigned" | "cross-referenced")
-                    )
-                })
-                .collect()
+    let timeline = fetch_paginated(
+        &client,
+        &format!(
+            "https://api.github.com/repos/{}/{}/issues/{}/timeline",
+            id.owner, id.repo, id.issue_number
+        ),
+        &token,
+    )?;
+    let events: Vec<serde_json::Value> = timeline
+        .into_iter()
+        .filter(|e| {
+            matches!(
+                e["event"].as_str(),
+                Some(
+                    "commented"
+                        | "labeled"
+                        | "unlabeled"
+                        | "closed"
+                        | "reopened"
+                        | "assigned"
+                        | "unassigned"
+                        | "renamed"
+                        | "milestoned"
+                        | "demilestoned"
+                        | "locked"
+                        | "cross-referenced"
+                )
+            )
         })
-        .unwrap_or_default();
+        .collect();
 
     let mut md = format!("# {}\n\n{}\n", title, body);
     md.push_str(&render_events(&events));
