@@ -46,6 +46,18 @@ fn relative_time(ts: &str) -> String {
     }
 }
 
+fn get_token() -> Result<String, Box<dyn std::error::Error>> {
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        return Ok(token);
+    }
+    let output = std::process::Command::new("gh").args(["auth", "token"]).output()?;
+    let token = String::from_utf8(output.stdout)?.trim().to_string();
+    if token.is_empty() {
+        return Err("No GitHub token found. Set GITHUB_TOKEN or install gh.".into());
+    }
+    Ok(token)
+}
+
 fn render_events(events: &[&serde_json::Value]) -> String {
     let mut md = String::new();
     for event in events {
@@ -107,38 +119,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Invalid GitHub issue URL: {}", args.url);
         std::process::exit(1);
     });
-    let output = std::process::Command::new("gh")
-        .args([
-            "api",
-            &format!("/repos/{}/{}/issues/{}", id.owner, id.repo, id.issue_number),
-        ])
-        .output()?;
-    let raw = String::from_utf8(output.stdout)?;
-    if raw
-        .trim()
-        .starts_with("Request forbidden by administrative rules")
-    {
-        eprintln!("{}", raw.trim());
+    let token = get_token().unwrap_or_else(|e| {
+        eprintln!("{}", e);
         std::process::exit(1);
-    }
-    let issue: serde_json::Value = serde_json::from_str(&raw)?;
+    });
+    let client = reqwest::blocking::Client::new();
+    let issue: serde_json::Value = client
+        .get(format!("https://api.github.com/repos/{}/{}/issues/{}", id.owner, id.repo, id.issue_number))
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "issue2md")
+        .send()?
+        .json()?;
     let title = issue["title"].as_str().unwrap_or("").to_string();
     let body = {
         let raw_body = issue["body"].as_str().unwrap_or("").to_string();
         regex!(r"#(\d+)").replace_all(&raw_body, "`#$1`").to_string()
     };
 
-    let tl_output = std::process::Command::new("gh")
-        .args([
-            "api",
-            &format!(
-                "/repos/{}/{}/issues/{}/timeline",
-                id.owner, id.repo, id.issue_number
-            ),
-        ])
-        .output()?;
-    let tl_raw = String::from_utf8(tl_output.stdout)?;
-    let timeline: serde_json::Value = serde_json::from_str(&tl_raw)?;
+    let timeline: serde_json::Value = client
+        .get(format!("https://api.github.com/repos/{}/{}/issues/{}/timeline", id.owner, id.repo, id.issue_number))
+        .header("Authorization", format!("Bearer {}", token))
+        .header("User-Agent", "issue2md")
+        .send()?
+        .json()?;
     let events: Vec<&serde_json::Value> = timeline
         .as_array()
         .map(|arr| {
