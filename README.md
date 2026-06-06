@@ -1,34 +1,20 @@
-### Input
-Usage: `issue2md URL [FILE]`
-Argument 1: Github issue URL
-Example: https://github.com/microsoft/vscode/issues/60579
+# issue2md
 
-Argument 2: File name
-Example: issue.md
+Converts a GitHub issue to a Markdown file.
 
-### Control Flow
+## Usage
 
-1. Get `owner`, `repo`, and `issue_number`
-owner: microsoft
-repo: vscode
-issue_number: 60579
+```
+issue2md <URL> [FILE]
+```
 
-`*github.com/{owner}/{repo}/issues/{issue_number}*`
+- `URL` — GitHub issue URL (e.g. `https://github.com/microsoft/vscode/issues/60579`)
+- `FILE` — output file name (default: `{repo}-{number}.md`)
 
-2. Get relevant JSON
+## Authentication
 
-Endpoints:
-GET /repos/{owner}/{repo}/issues/{issue_number}
-GET /repos/{owner}/{repo}/issues/{issue_number}/comments
-GET /repos/{owner}/{repo}/issues/{issue_number}/events
-GET /repos/{owner}/{repo}/issues/{issue_number}/timeline
-GET /repos/{owner}/{repo}/issues/{issue_number}/labels
-GET /repos/{owner}/{repo}/issues/{issue_number}/reactions
+Tries `GITHUB_TOKEN` env var first, then falls back to `gh auth token` if the GitHub CLI is installed.
 
-3. Parse JSON into Markdown document
+## Output
 
-4. Save Markdown document to file
-
-### Output
-
-No terminal output except for errors, saves markdown document to file
+Writes a Markdown file containing the issue body and a chronological timeline of comments, labels, assignments, renames, milestones, and cross-references. Errors are printed to stderr.
